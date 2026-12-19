@@ -78,10 +78,10 @@ pub async fn launch_verification_browser(client: &Client, urls: &[&str]) -> Resu
 
     let mut cmd = Command::new(&exe);
     cmd.arg("--remote-debugging-port=9222")
+        .arg("--remote-debugging-address=127.0.0.1")
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--remote-allow-origins=*");
+        .arg("--no-default-browser-check");
     for u in urls {
         cmd.arg(u);
     }
@@ -100,6 +100,15 @@ pub async fn launch_verification_browser(client: &Client, urls: &[&str]) -> Resu
     bail!("Браузер запущен, но порт отладки 9222 не ответил. Закройте все окна этого профиля и попробуйте снова.");
 }
 
+fn url_matches_domain(url: &str, domain_substr: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host.contains(domain_substr)
+}
+
 async fn find_or_open_tab_ws(
     client: &Client,
     domain_substr: &str,
@@ -115,7 +124,7 @@ async fn find_or_open_tab_ws(
     for t in &tabs {
         let typ = t.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
-        if typ == "page" && url.contains(domain_substr) {
+        if typ == "page" && url_matches_domain(url, domain_substr) {
             if let Some(ws) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
                 return Ok(ws.to_string());
             }
@@ -177,10 +186,10 @@ async fn eval_in_domain_inner(
             .await?;
         let on_domain = tabs.iter().any(|t| {
             t.get("type").and_then(|v| v.as_str()) == Some("page")
-                && t.get("url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .contains(domain_substr)
+                && url_matches_domain(
+                    t.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                    domain_substr,
+                )
         });
         if !on_domain {
             return Ok(Value::Null);
@@ -229,21 +238,21 @@ pub async fn navigate_and_eval(
 ) -> Result<Value> {
     let _guard = CDP_TAB_LOCK.lock().await;
     let mut res = tokio::time::timeout(
-        Duration::from_secs(25),
+        Duration::from_secs(35),
         navigate_and_eval_inner(client, domain_substr, target_url, js_extract),
     )
     .await
-    .context("CDP navigate_and_eval timeout (25s)")?;
+    .context("CDP navigate_and_eval timeout (35s)")?;
     if let Err(ref e) = res {
         let msg = format!("{e:#}");
         if msg.contains("10053") || msg.contains("IO error") || msg.contains("WebSocket") || msg.contains("Connection reset") {
             tokio::time::sleep(Duration::from_millis(350)).await;
             res = tokio::time::timeout(
-                Duration::from_secs(25),
+                Duration::from_secs(35),
                 navigate_and_eval_inner(client, domain_substr, target_url, js_extract),
             )
             .await
-            .context("CDP navigate_and_eval timeout (25s)")?;
+            .context("CDP navigate_and_eval timeout (35s)")?;
         }
     }
     let first = res?;
@@ -274,12 +283,54 @@ async fn wait_for_captcha_solved(
         .await
         .context("CDP WebSocket connect error")?;
 
+    let quick_captcha_check = r#"(() => {
+        const t = (document.title || '') + ' ' + (document.body ? document.body.innerText : '').slice(0, 600);
+        const cap = /captcha|капча|не\s*робот|are you a robot|подтвердите, что вы|security check|проверка безопасности|antibot|почти готово|доступ ограничен|showcaptcha/i.test(t)
+            || !!document.querySelector('[class*="captcha" i], [id*="captcha" i], iframe[src*="captcha" i]');
+        return { captcha: cap, len: (document.body ? document.body.innerText : '').trim().length };
+    })()"#;
+
     let mut non_captcha_empty_ticks = 0u32;
-    for step in 0..100u64 {
-        tokio::time::sleep(Duration::from_millis(750)).await;
-        if !crate::webview_host::is_visible() {
+    for step in 0..240u64 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if step >= 8 && !crate::webview_host::is_visible() {
             break;
         }
+        let check_eval = json!({
+            "id": 4000 + step,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": quick_captcha_check,
+                "returnByValue": true
+            }
+        });
+        if ws.send(Message::Text(check_eval.to_string().into())).await.is_err() {
+            break;
+        }
+        let mut check_val = Value::Null;
+        while let Some(msg) = ws.next().await {
+            let Ok(msg) = msg else { break };
+            if let Message::Text(txt) = msg {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    if val.get("id").and_then(|v| v.as_u64()) == Some(4000 + step) {
+                        check_val = val
+                            .pointer("/result/result/value")
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        break;
+                    }
+                }
+            }
+        }
+        let is_cap = check_val.get("captcha").and_then(|v| v.as_bool()) == Some(true);
+        let body_len = check_val.get("len").and_then(|v| v.as_u64()).unwrap_or(0);
+        if is_cap || body_len < 40 {
+            continue;
+        }
+
+        // Капча пройдена — сразу скрываем окно, а скролл и парсинг доделываем в фоне
+        crate::webview_host::hide_window();
+
         let eval = json!({
             "id": 5000 + step,
             "method": "Runtime.evaluate",
@@ -307,8 +358,9 @@ async fn wait_for_captcha_solved(
                 }
             }
         }
-        let is_cap = val_out.get("captcha").and_then(|v| v.as_bool()) == Some(true);
-        if is_cap {
+        let eval_cap = val_out.get("captcha").and_then(|v| v.as_bool()) == Some(true);
+        if eval_cap {
+            crate::webview_host::show_window();
             non_captcha_empty_ticks = 0;
             continue;
         }
@@ -319,7 +371,6 @@ async fn wait_for_captcha_solved(
             .unwrap_or(false);
         let no_res = val_out.get("noResults").and_then(|v| v.as_bool()) == Some(true);
         if has_items || no_res {
-            crate::webview_host::hide_window();
             let blank = json!({
                 "id": 9998,
                 "method": "Page.navigate",
@@ -329,11 +380,11 @@ async fn wait_for_captcha_solved(
             return Ok(val_out);
         }
         non_captcha_empty_ticks += 1;
-        if non_captcha_empty_ticks >= 10 {
-            crate::webview_host::hide_window();
+        if non_captcha_empty_ticks >= 8 {
             return Ok(val_out);
         }
     }
+    crate::webview_host::hide_window();
     Ok(json!({ "captcha": true }))
 }
 
@@ -366,10 +417,14 @@ async fn navigate_and_eval_inner(
         }
     }
 
-    // Опрашиваем страницу до 5.2 сек, пока появятся карточки или капча
+    // Опрашиваем страницу до 16 сек, пока появятся карточки или капча
     let mut last_val = Value::Null;
-    for attempt in 0..13 {
-        tokio::time::sleep(Duration::from_millis(if attempt == 0 { 900 } else { 400 })).await;
+    let poll_start = std::time::Instant::now();
+    for attempt in 0..32u64 {
+        tokio::time::sleep(Duration::from_millis(if attempt == 0 { 800 } else { 450 })).await;
+        if attempt > 0 && poll_start.elapsed() >= Duration::from_secs(16) {
+            break;
+        }
 
         let eval = json!({
             "id": 2 + attempt,

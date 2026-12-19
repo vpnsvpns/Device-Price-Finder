@@ -189,9 +189,16 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
                     }}
                 }}
             }};
+            const hasAny = items.length > 0 || apiJsons.length > 0;
+            if (!hasAny) {{
+                const bodyTxt = document.body?.innerText || '';
+                const noResults = /простите, по вашему запросу товаров сейчас нет|ничего не нашлось/i.test(bodyTxt);
+                return {{ items, apiJsons, detailMap, noResults }};
+            }}
             const detailMap = {{}};
-            for (let i = 0; i < candIds.length; i += 8) {{
-                await Promise.all(candIds.slice(i, i + 8).map(async id => {{
+            const limitedIds = candIds.slice(0, 12);
+            for (let i = 0; i < limitedIds.length; i += 6) {{
+                await Promise.all(limitedIds.slice(i, i + 6).map(async id => {{
                     try {{
                         const r = await fetch('https://www.ozon.ru/api/entrypoint-api.bx/page/json/v2?url=' + encodeURIComponent('/product/' + id + '/'), {{ credentials: 'include' }});
                         if (!r.ok) return;
@@ -236,6 +243,9 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
         let dom_val = browser::navigate_and_eval(client, "ozon.ru", &search_url, &js_dom).await?;
         if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
             bail!("нужно пройти проверку в окне браузера на Ozon");
+        }
+        if dom_val.get("noResults").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(Vec::new());
         }
         let mut combined = parse_ozon_dom(&dom_val);
         if let Some(arr) = dom_val.get("apiJsons").and_then(|v| v.as_array()) {
@@ -438,7 +448,11 @@ fn parse_ozon_json(json: &Value) -> Vec<Offer> {
                 ref_price_rub: None,
                 discount_pct: None,
                 is_ali_combo: false,
-                url: format!("https://www.ozon.ru{}", link.split('?').next().unwrap_or(link)),
+                url: if link.starts_with("http") {
+                    link.split('?').next().unwrap_or(link).to_string()
+                } else {
+                    format!("https://www.ozon.ru{}", link.split('?').next().unwrap_or(link))
+                },
             });
         }
     }
@@ -481,13 +495,18 @@ fn parse_ozon_dom(val: &Value) -> Vec<Offer> {
             ref_price_rub: None,
             discount_pct: None,
             is_ali_combo: false,
-            url: format!("https://www.ozon.ru{}", href.split('?').next().unwrap_or(href)),
+            url: if href.starts_with("http") {
+                href.split('?').next().unwrap_or(href).to_string()
+            } else {
+                format!("https://www.ozon.ru{}", href.split('?').next().unwrap_or(href))
+            },
         });
     }
     out
 }
 
 fn parse_digits(s: &str) -> u64 {
-    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    let head = s.split([',', '.']).next().unwrap_or(s);
+    let digits: String = head.chars().filter(|c| c.is_ascii_digit()).collect();
     digits.parse().unwrap_or(0)
 }

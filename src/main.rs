@@ -14,6 +14,7 @@ use models::{
     FastDeliveryMaxDays, GeoLocation, Marketplace, Offer, SearchConfig,
 };
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,6 +28,32 @@ enum WorkerMsg {
 
 type ImgCache = Arc<Mutex<HashMap<String, Option<egui::TextureHandle>>>>;
 type ImgLoading = Arc<Mutex<HashSet<String>>>;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedSettings {
+    address_input: String,
+    location: GeoLocation,
+    avito_scope: AvitoScope,
+    avito_condition: AvitoCondition,
+    avito_category: AvitoCategory,
+    min_seller_rating: f32,
+}
+
+fn settings_file_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("HOME"))?;
+    Some(
+        std::path::PathBuf::from(base)
+            .join("device-price-finder")
+            .join("settings.json"),
+    )
+}
+
+fn load_saved_settings() -> Option<SavedSettings> {
+    let path = settings_file_path()?;
+    let txt = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&txt).ok()
+}
 
 struct AppState {
     rt: tokio::runtime::Runtime,
@@ -62,15 +89,19 @@ struct AppState {
     is_scanning: bool,
     scan_progress: f32,
     status_line: String,
+    search_abort: Option<tokio::task::AbortHandle>,
 
     // Результаты
     offers: Vec<Offer>,
     warnings: Vec<String>,
 
-    // Кеш загруженных фото карточек
+    // Кеш загруженных фото карточек и иконки площадок
     img_cache: ImgCache,
     img_loading: ImgLoading,
     img_sem: Arc<tokio::sync::Semaphore>,
+    mp_icons: HashMap<Marketplace, egui::TextureHandle>,
+    app_icon_tex: Option<egui::TextureHandle>,
+    last_saved_settings: String,
 
     inbox: Arc<Mutex<Vec<WorkerMsg>>>,
 }
@@ -85,6 +116,9 @@ impl AppState {
             .build()
             .expect("tokio runtime");
 
+        let mp_icons = load_mp_icons(&cc.egui_ctx);
+        let app_icon_tex = load_tex_from_png(&cc.egui_ctx, "app_title_icon", include_bytes!("../assets/app.png"));
+
         let client = Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .timeout(Duration::from_secs(20))
@@ -93,7 +127,19 @@ impl AppState {
 
         let inbox = Arc::new(Mutex::new(Vec::new()));
 
-        Self {
+        let saved = load_saved_settings();
+        let default_loc = GeoLocation {
+            query: "Москва".to_string(),
+            display_name: "Москва (по умолчанию)".to_string(),
+            lat: 55.7558,
+            lon: 37.6173,
+            wb_dest: -1257786,
+            nearest_pvz: None,
+            ym_region_id: 213,
+            avito_slug: "moskva".to_string(),
+        };
+
+        let mut state = Self {
             rt,
             client,
             use_wb: true,
@@ -101,20 +147,14 @@ impl AppState {
             use_ali: true,
             use_ym: true,
             use_avito: true,
-            avito_scope: AvitoScope::MyCity,
-            avito_condition: AvitoCondition::Any,
-            avito_category: AvitoCategory::All,
-            address_input: "Москва".to_string(),
-            location: GeoLocation {
-                query: "Москва".to_string(),
-                display_name: "Москва (по умолчанию)".to_string(),
-                lat: 55.7558,
-                lon: 37.6173,
-                wb_dest: -1257786,
-                nearest_pvz: None,
-                ym_region_id: 213,
-                avito_slug: "moskva".to_string(),
-            },
+            avito_scope: saved.as_ref().map(|s| s.avito_scope).unwrap_or(AvitoScope::MyCity),
+            avito_condition: saved.as_ref().map(|s| s.avito_condition).unwrap_or(AvitoCondition::Any),
+            avito_category: saved.as_ref().map(|s| s.avito_category).unwrap_or(AvitoCategory::All),
+            address_input: saved
+                .as_ref()
+                .map(|s| s.address_input.clone())
+                .unwrap_or_else(|| "Москва".to_string()),
+            location: saved.as_ref().map(|s| s.location.clone()).unwrap_or(default_loc),
             geo_busy: false,
             delivery_pref: DeliveryPreference::DoesNotMatter,
             fast_delivery_max: FastDeliveryMaxDays::Any,
@@ -123,17 +163,48 @@ impl AppState {
             min_deal_discount_pct: 30,
             hide_ali_combo: false,
             allow_no_reviews: false,
-            min_seller_rating: 4.3,
+            min_seller_rating: saved.as_ref().map(|s| s.min_seller_rating).unwrap_or(4.3),
             device_query: String::new(),
             is_scanning: false,
             scan_progress: 0.0,
             status_line: "Выберите маркетплейсы и введите название товара.".to_string(),
+            search_abort: None,
             offers: Vec::new(),
             warnings: Vec::new(),
             img_cache: Arc::new(Mutex::new(HashMap::new())),
             img_loading: Arc::new(Mutex::new(HashSet::new())),
             img_sem: Arc::new(tokio::sync::Semaphore::new(8)),
+            mp_icons,
+            app_icon_tex,
+            last_saved_settings: String::new(),
             inbox,
+        };
+        state.last_saved_settings = serde_json::to_string(&state.snapshot_settings()).unwrap_or_default();
+        state
+    }
+
+    fn snapshot_settings(&self) -> SavedSettings {
+        SavedSettings {
+            address_input: self.address_input.clone(),
+            location: self.location.clone(),
+            avito_scope: self.avito_scope,
+            avito_condition: self.avito_condition,
+            avito_category: self.avito_category,
+            min_seller_rating: self.min_seller_rating,
+        }
+    }
+
+    fn save_settings_if_changed(&mut self) {
+        if let Ok(cur) = serde_json::to_string(&self.snapshot_settings()) {
+            if cur != self.last_saved_settings {
+                self.last_saved_settings = cur.clone();
+                if let Some(path) = settings_file_path() {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(path, cur);
+                }
+            }
         }
     }
 
@@ -195,7 +266,7 @@ impl AppState {
         self.rt.spawn(async move {
             match geo::resolve_location(&client, &query).await {
                 Ok((loc, _)) => {
-                    inbox.lock().unwrap().push(WorkerMsg::LocationResolved(loc));
+                    inbox.lock().unwrap_or_else(|e| e.into_inner()).push(WorkerMsg::LocationResolved(loc));
                 }
                 Err(e) => {
                     inbox
@@ -227,10 +298,10 @@ impl AppState {
 
         let client = self.client.clone();
         let inbox = self.inbox.clone();
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             webview_host::hide_window();
             let push_prog = |p: f32, msg: String| {
-                inbox.lock().unwrap().push(WorkerMsg::Progress(p, msg));
+                inbox.lock().unwrap_or_else(|e| e.into_inner()).push(WorkerMsg::Progress(p, msg));
                 ctx.request_repaint();
             };
             if !browser::is_browser_ready(&client).await {
@@ -243,7 +314,7 @@ impl AppState {
                     }
                 }
             }
-            let (raw_offers, warnings) =
+            let (raw_offers, mut warnings) =
                 markets::search_all_with_progress(&client, &query, &cfg, |idx, total, mp| {
                     let p = 0.15 + 0.55 * (idx as f32 - 0.5) / (total as f32);
                     push_prog(p, format!("Поиск на {mp} ({idx}/{total})..."));
@@ -252,7 +323,9 @@ impl AppState {
             push_prog(0.75, "Фильтрация и сортировка предложений...".to_string());
             let filtered = filter::filter_and_sort(&query, None, None, raw_offers, &cfg);
             push_prog(0.84, "Проверка цен и наличия топ-карточек...".to_string());
-            let verified = verify::verify_top_offers(&client, &query, None, filtered, &cfg, 3).await;
+            let (verified, verify_warnings) =
+                verify::verify_top_offers(&client, &query, None, filtered, &cfg, 3).await;
+            warnings.extend(verify_warnings);
             push_prog(0.95, "Завершение и выгрузка фонового движка...".to_string());
             let final_offers = filter::annotate_and_filter_deals(verified, None, &cfg);
             let has_captcha = warnings.iter().any(|w| {
@@ -267,10 +340,22 @@ impl AppState {
             }
             inbox
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .push(WorkerMsg::SingleDeviceDone(query, final_offers, warnings));
             ctx.request_repaint();
         });
+        self.search_abort = Some(handle.abort_handle());
+    }
+
+    fn cancel_search(&mut self) {
+        if let Some(h) = self.search_abort.take() {
+            h.abort();
+        }
+        self.is_scanning = false;
+        self.scan_progress = 0.0;
+        self.status_line = "Поиск отменён.".to_string();
+        webview_host::hide_window();
+        webview_host::shutdown_if_hidden();
     }
 
     fn ensure_image(&self, ctx: &egui::Context, raw_url: &str) -> Option<egui::TextureHandle> {
@@ -279,16 +364,16 @@ impl AppState {
         } else {
             raw_url.to_string()
         };
-        if url.is_empty() {
+        if url.is_empty() || !is_safe_public_http_url(&url) {
             return None;
         }
 
-        if let Some(entry) = self.img_cache.lock().unwrap().get(&url) {
+        if let Some(entry) = self.img_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&url) {
             return entry.clone();
         }
 
         {
-            let mut loading = self.img_loading.lock().unwrap();
+            let mut loading = self.img_loading.lock().unwrap_or_else(|e| e.into_inner());
             if loading.contains(&url) {
                 return None;
             }
@@ -328,7 +413,15 @@ impl AppState {
                 if !resp.status().is_success() {
                     continue;
                 }
+                if resp.content_length().map(|l| l > 8 * 1024 * 1024).unwrap_or(false) {
+                    permanent_fail = true;
+                    break;
+                }
                 if let Ok(bytes) = resp.bytes().await {
+                    if bytes.len() > 8 * 1024 * 1024 {
+                        permanent_fail = true;
+                        break;
+                    }
                     if let Ok(dyn_img) = image::load_from_memory(&bytes) {
                         let resized = dyn_img
                             .resize(144, 144, image::imageops::FilterType::Triangle)
@@ -357,9 +450,9 @@ impl AppState {
             }
 
             if loaded.is_some() || permanent_fail {
-                cache.lock().unwrap().insert(url.clone(), loaded);
+                cache.lock().unwrap_or_else(|e| e.into_inner()).insert(url.clone(), loaded);
             }
-            loading.lock().unwrap().remove(&url);
+            loading.lock().unwrap_or_else(|e| e.into_inner()).remove(&url);
             ctx_c.request_repaint();
         });
 
@@ -367,7 +460,7 @@ impl AppState {
     }
 
     fn drain_inbox(&mut self) {
-        let msgs: Vec<WorkerMsg> = self.inbox.lock().unwrap().drain(..).collect();
+        let msgs: Vec<WorkerMsg> = self.inbox.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
         for msg in msgs {
             match msg {
                 WorkerMsg::LocationResolved(loc) => {
@@ -400,6 +493,22 @@ impl AppState {
 impl eframe::App for AppState {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_inbox();
+        self.save_settings_if_changed();
+        handle_borderless_resize(ctx);
+        draw_custom_titlebar(ctx, self.app_icon_tex.as_ref());
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if !is_max {
+            let rect = ctx.screen_rect();
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("win_border"),
+            ))
+            .rect_stroke(
+                rect.shrink(0.5),
+                0.0,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(58, 58, 72)),
+            );
+        }
 
         egui::SidePanel::left("controls")
             .resizable(false)
@@ -407,12 +516,15 @@ impl eframe::App for AppState {
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
                     .fill(egui::Color32::from_rgb(6, 6, 8))
-                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(20, 20, 24)))
-                    .inner_margin(egui::Margin::symmetric(14.0, 14.0)),
+                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(36, 36, 46)))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(
@@ -457,11 +569,11 @@ impl eframe::App for AppState {
                             }
                         });
                         ui.add_space(3.0);
-                        ui.checkbox(&mut self.use_wb, "Wildberries");
-                        ui.checkbox(&mut self.use_ozon, "Ozon");
-                        ui.checkbox(&mut self.use_ali, "AliExpress");
-                        ui.checkbox(&mut self.use_ym, "Yandex Market");
-                        ui.checkbox(&mut self.use_avito, "Avito");
+                        mp_checkbox_row(ui, &self.mp_icons, Marketplace::Wildberries, &mut self.use_wb);
+                        mp_checkbox_row(ui, &self.mp_icons, Marketplace::Ozon, &mut self.use_ozon);
+                        mp_checkbox_row(ui, &self.mp_icons, Marketplace::AliExpress, &mut self.use_ali);
+                        mp_checkbox_row(ui, &self.mp_icons, Marketplace::YandexMarket, &mut self.use_ym);
+                        mp_checkbox_row(ui, &self.mp_icons, Marketplace::Avito, &mut self.use_avito);
                         if self.use_avito {
                             ui.indent("avito_scope_indent", |ui| {
                                 ui.radio_value(
@@ -543,7 +655,7 @@ impl eframe::App for AppState {
                             }
                         });
                         ui.label(
-                            egui::RichText::new(format!("📍 {}", self.location.display_name))
+                            egui::RichText::new(format!("📍 {}", short_region_name(&self.location.display_name)))
                                 .small()
                                 .color(egui::Color32::from_rgb(167, 139, 250)),
                         );
@@ -660,12 +772,19 @@ impl eframe::App for AppState {
             ui.add_space(8.0);
             if self.is_scanning {
                 let pct = (self.scan_progress * 100.0).round() as u32;
-                ui.add(
-                    egui::ProgressBar::new(self.scan_progress)
-                        .desired_height(6.0)
-                        .fill(egui::Color32::from_rgb(250, 250, 252))
-                        .animate(true),
-                );
+                ui.horizontal(|ui| {
+                    let bar_w = (ui.available_width() - 96.0).max(120.0);
+                    ui.add_sized(
+                        egui::vec2(bar_w, 8.0),
+                        egui::ProgressBar::new(self.scan_progress)
+                            .desired_height(6.0)
+                            .fill(egui::Color32::from_rgb(250, 250, 252))
+                            .animate(true),
+                    );
+                    if ui.button("Отмена").clicked() {
+                        self.cancel_search();
+                    }
+                });
                 ui.label(
                     egui::RichText::new(format!("{pct}% · {}", self.status_line))
                         .small()
@@ -694,9 +813,22 @@ impl eframe::App for AppState {
                 } else {
                     let list_w = (ui.available_width() - 18.0).max(320.0);
                     let offers_snapshot = self.offers.clone();
+                    let best_idx = offers_snapshot
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, x)| x.price_rub + x.delivery_cost_rub.unwrap_or(0))
+                        .map(|(i, _)| i);
                     for (idx, o) in offers_snapshot.iter().enumerate() {
                         let tex = self.ensure_image(ctx, &o.image_url);
-                        render_offer_card(ui, o, tex.as_ref(), idx == 0, list_w);
+                        render_offer_card(
+                            ui,
+                            o,
+                            tex.as_ref(),
+                            &self.mp_icons,
+                            idx == 0,
+                            best_idx == Some(idx),
+                            list_w,
+                        );
                         ui.add_space(5.0);
                     }
                 }
@@ -709,7 +841,9 @@ fn render_offer_card(
     ui: &mut egui::Ui,
     o: &Offer,
     tex: Option<&egui::TextureHandle>,
+    mp_icons: &HashMap<Marketplace, egui::TextureHandle>,
     highlight: bool,
+    is_best: bool,
     card_w: f32,
 ) {
     let frame = if highlight {
@@ -753,7 +887,9 @@ fn render_offer_card(
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if ui.button("Открыть ↗").clicked() {
-                            let _ = open::that(&o.url);
+                            if o.url.starts_with("https://") || o.url.starts_with("http://") {
+                                let _ = open::that(&o.url);
+                            }
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
                             ui.label(
@@ -762,6 +898,21 @@ fn render_offer_card(
                                     .size(18.0)
                                     .color(egui::Color32::from_rgb(250, 250, 255)),
                             );
+                            if is_best {
+                                egui::Frame::none()
+                                    .fill(egui::Color32::from_rgba_unmultiplied(74, 222, 128, 32))
+                                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(74, 222, 128)))
+                                    .rounding(6.0)
+                                    .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new("Лучшая цена")
+                                                .small()
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(74, 222, 128)),
+                                        );
+                                    });
+                            }
                             if let Some(dc) = o.delivery_cost_rub.filter(|&c| c > 0) {
                                 ui.label(
                                     egui::RichText::new(format!("(+{dc} ₽ дост. = {} ₽)", o.price_rub + dc))
@@ -786,6 +937,7 @@ fn render_offer_card(
                                         .color(egui::Color32::from_rgb(251, 191, 36)),
                                 );
                             }
+                            draw_mp_icon(ui, mp_icons, o.marketplace, 14.0);
                             ui.label(egui::RichText::new(o.marketplace.label()).strong());
                             ui.label(&o.title);
                         });
@@ -1047,6 +1199,299 @@ fn paint_dotify_halftone(ui: &egui::Ui) {
     }
 }
 
+fn is_safe_public_http_url(u: &str) -> bool {
+    let rest = if let Some(r) = u.strip_prefix("https://") {
+        r
+    } else if let Some(r) = u.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host == "0.0.0.0"
+        || host.starts_with("127.")
+        || host.starts_with("169.254.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.contains('[')
+        || host == "::1"
+    {
+        return false;
+    }
+    true
+}
+
+fn short_region_name(display_name: &str) -> String {
+    let parts: Vec<&str> = display_name
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(region) = parts.iter().find(|p| {
+        let low = p.to_lowercase();
+        low.contains("область")
+            || low.contains("край")
+            || low.contains("республика")
+            || low.contains("автономный округ")
+            || low.contains("автономная область")
+    }) {
+        return (*region).to_string();
+    }
+    parts
+        .first()
+        .copied()
+        .unwrap_or(display_name)
+        .to_string()
+}
+
+fn load_tex_from_png(
+    ctx: &egui::Context,
+    id: &str,
+    bytes: &[u8],
+) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Some(ctx.load_texture(id, color_img, egui::TextureOptions::LINEAR))
+}
+
+fn handle_borderless_resize(ctx: &egui::Context) {
+    let (is_max, rect, pointer_pos, primary_pressed) = ctx.input(|i| {
+        (
+            i.viewport().maximized.unwrap_or(false),
+            i.screen_rect(),
+            i.pointer.hover_pos(),
+            i.pointer.primary_pressed(),
+        )
+    });
+    if is_max {
+        return;
+    }
+    let Some(pos) = pointer_pos else {
+        return;
+    };
+    let m = 5.0;
+    let left = pos.x <= rect.left() + m;
+    let right = pos.x >= rect.right() - m;
+    let top = pos.y <= rect.top() + m;
+    let bottom = pos.y >= rect.bottom() - m;
+    let dir = match (left, right, top, bottom) {
+        (true, _, true, _) => Some(egui::ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(egui::ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(egui::ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(egui::ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(egui::ResizeDirection::West),
+        (_, true, _, _) => Some(egui::ResizeDirection::East),
+        (_, _, true, _) => Some(egui::ResizeDirection::North),
+        (_, _, _, true) => Some(egui::ResizeDirection::South),
+        _ => None,
+    };
+    if let Some(d) = dir {
+        let icon = match d {
+            egui::ResizeDirection::North | egui::ResizeDirection::South => egui::CursorIcon::ResizeVertical,
+            egui::ResizeDirection::East | egui::ResizeDirection::West => egui::CursorIcon::ResizeHorizontal,
+            egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => egui::CursorIcon::ResizeNwSe,
+            egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => egui::CursorIcon::ResizeNeSw,
+        };
+        ctx.set_cursor_icon(icon);
+        if primary_pressed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+        }
+    }
+}
+
+fn draw_custom_titlebar(ctx: &egui::Context, icon_tex: Option<&egui::TextureHandle>) {
+    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    egui::TopBottomPanel::top("custom_titlebar")
+        .exact_height(34.0)
+        .frame(
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(8, 8, 11))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(36, 36, 46)))
+                .inner_margin(egui::Margin {
+                    left: 12.0,
+                    right: 6.0,
+                    top: 0.0,
+                    bottom: 0.0,
+                }),
+        )
+        .show(ctx, |ui| {
+            let full_rect = ui.max_rect();
+            let btns_w = 120.0;
+            let drag_rect = egui::Rect::from_min_max(
+                full_rect.min,
+                egui::pos2((full_rect.max.x - btns_w).max(full_rect.min.x), full_rect.max.y),
+            );
+            let drag_resp = ui.interact(
+                drag_rect,
+                ui.id().with("tb_drag"),
+                egui::Sense::click_and_drag(),
+            );
+            if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag_resp.double_clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+            }
+
+            ui.horizontal_centered(|ui| {
+                let _ = icon_tex;
+                let (logo_rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(logo_rect, 4.5, egui::Color32::from_rgb(18, 18, 26));
+                p.rect_stroke(logo_rect.shrink(0.5), 4.5, egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(66, 66, 84)));
+                let lc = egui::pos2(logo_rect.center().x - 1.2, logo_rect.center().y - 1.2);
+                p.circle_stroke(lc, 3.8, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(245, 245, 252)));
+                p.circle_filled(lc, 1.3, egui::Color32::from_rgb(74, 222, 128));
+                p.line_segment(
+                    [egui::pos2(lc.x + 2.8, lc.y + 2.8), egui::pos2(lc.x + 5.7, lc.y + 5.7)],
+                    egui::Stroke::new(1.7_f32, egui::Color32::from_rgb(245, 245, 252)),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new("Device Price Finder")
+                        .size(12.5)
+                        .strong()
+                        .color(egui::Color32::from_rgb(220, 220, 232)),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let btn_size = egui::vec2(36.0, 26.0);
+
+                    // Close (X) — vector icon
+                    let (close_rect, close_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                    let close_color = if close_resp.hovered() {
+                        ui.painter().rect_filled(
+                            close_rect,
+                            6.0,
+                            egui::Color32::from_rgba_unmultiplied(220, 38, 38, 210),
+                        );
+                        egui::Color32::WHITE
+                    } else {
+                        egui::Color32::from_rgb(200, 200, 214)
+                    };
+                    let cc = close_rect.center();
+                    let r = 4.5;
+                    let close_stroke = egui::Stroke::new(1.3_f32, close_color);
+                    ui.painter().line_segment([egui::pos2(cc.x - r, cc.y - r), egui::pos2(cc.x + r, cc.y + r)], close_stroke);
+                    ui.painter().line_segment([egui::pos2(cc.x + r, cc.y - r), egui::pos2(cc.x - r, cc.y + r)], close_stroke);
+                    if close_resp.clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+
+                    // Maximize / Restore — vector icon
+                    let (max_rect, max_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                    let max_color = if max_resp.hovered() {
+                        ui.painter().rect_filled(
+                            max_rect,
+                            6.0,
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                        );
+                        egui::Color32::WHITE
+                    } else {
+                        egui::Color32::from_rgb(190, 190, 204)
+                    };
+                    let mc = max_rect.center();
+                    let max_stroke = egui::Stroke::new(1.2_f32, max_color);
+                    if is_max {
+                        let back = egui::Rect::from_center_size(egui::pos2(mc.x + 1.5, mc.y - 1.5), egui::vec2(7.5, 7.5));
+                        let front = egui::Rect::from_center_size(egui::pos2(mc.x - 1.5, mc.y + 1.5), egui::vec2(7.5, 7.5));
+                        ui.painter().rect_stroke(back, 1.0, max_stroke);
+                        ui.painter().rect_filled(front, 1.0, egui::Color32::from_rgb(8, 8, 11));
+                        ui.painter().rect_stroke(front, 1.0, max_stroke);
+                    } else {
+                        let box_r = egui::Rect::from_center_size(mc, egui::vec2(9.0, 9.0));
+                        ui.painter().rect_stroke(box_r, 1.0, max_stroke);
+                    }
+                    if max_resp.clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    }
+
+                    // Minimize (—) — vector icon
+                    let (min_rect, min_resp) = ui.allocate_exact_size(btn_size, egui::Sense::click());
+                    let min_color = if min_resp.hovered() {
+                        ui.painter().rect_filled(
+                            min_rect,
+                            6.0,
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                        );
+                        egui::Color32::WHITE
+                    } else {
+                        egui::Color32::from_rgb(190, 190, 204)
+                    };
+                    let nc = min_rect.center();
+                    ui.painter().line_segment(
+                        [egui::pos2(nc.x - 5.0, nc.y + 0.5), egui::pos2(nc.x + 5.0, nc.y + 0.5)],
+                        egui::Stroke::new(1.3_f32, min_color),
+                    );
+                    if min_resp.clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                });
+            });
+        });
+}
+
+fn load_mp_icons(ctx: &egui::Context) -> HashMap<Marketplace, egui::TextureHandle> {
+    let entries: [(Marketplace, &str, &[u8]); 5] = [
+        (Marketplace::Wildberries, "mp_wb", include_bytes!("../assets/icons/wb.png")),
+        (Marketplace::Ozon, "mp_ozon", include_bytes!("../assets/icons/ozon.png")),
+        (Marketplace::AliExpress, "mp_ali", include_bytes!("../assets/icons/ali.png")),
+        (Marketplace::YandexMarket, "mp_ym", include_bytes!("../assets/icons/ym.png")),
+        (Marketplace::Avito, "mp_avito", include_bytes!("../assets/icons/avito.png")),
+    ];
+    let mut map = HashMap::new();
+    for (mp, id, bytes) in entries {
+        if let Ok(img) = image::load_from_memory(bytes) {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let tex = ctx.load_texture(id, color_img, egui::TextureOptions::LINEAR);
+            map.insert(mp, tex);
+        }
+    }
+    map
+}
+
+fn draw_mp_icon(
+    ui: &mut egui::Ui,
+    icons: &HashMap<Marketplace, egui::TextureHandle>,
+    mp: Marketplace,
+    size: f32,
+) {
+    if let Some(tex) = icons.get(&mp) {
+        ui.add(egui::Image::new((tex.id(), egui::vec2(size, size))).rounding(3.0));
+    }
+}
+
+fn mp_checkbox_row(
+    ui: &mut egui::Ui,
+    icons: &HashMap<Marketplace, egui::TextureHandle>,
+    mp: Marketplace,
+    checked: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.checkbox(checked, "");
+        draw_mp_icon(ui, icons, mp, 15.0);
+        if ui.add(egui::Label::new(mp.label()).sense(egui::Sense::click())).clicked() {
+            *checked = !*checked;
+        }
+    });
+}
+
 fn setup_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
@@ -1167,7 +1612,10 @@ fn run_diag(query: &str, geo_q: &str) -> anyhow::Result<()> {
             log.push_str(&format!("  WARN: {w}\n"));
         }
         let filtered = filter::filter_and_sort(query, None, None, raw, &cfg);
-        let verified = verify::verify_top_offers(&client, query, None, filtered, &cfg, 3).await;
+        let (verified, vwarns) = verify::verify_top_offers(&client, query, None, filtered, &cfg, 3).await;
+        for w in &vwarns {
+            log.push_str(&format!("  VERIFY WARN: {w}\n"));
+        }
         let final_offers = filter::annotate_and_filter_deals(verified, None, &cfg);
         log.push_str(&format!("Final offers: {}\n", final_offers.len()));
         let mut empty_by_mp: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -1259,10 +1707,16 @@ fn main() -> eframe::Result<()> {
         let _ = run_diag(q, geo_q);
         return Ok(());
     }
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_inner_size([1120.0, 742.0])
+        .with_min_inner_size([860.0, 580.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/app.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 740.0])
-            .with_min_inner_size([860.0, 580.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

@@ -19,7 +19,7 @@
 
 ## Запуск (Windows)
 
-Скачайте `device-price-finder.exe` из раздела **Releases** (или архив `Device-Price-Finder-win64.zip`) и запустите программу.
+Скачайте `device-price-finder.exe` из раздела **Releases** (или архив `Device-Price-Finder-win64.zip`) и запустите программу. Дополнительно скачивать DLL не нужно — всё необходимое уже вшито в `.exe`.
 
 Для работы встроенного движка требуется стандартный Microsoft Edge WebView2 Runtime (в Windows 10/11 обычно уже установлен).
 

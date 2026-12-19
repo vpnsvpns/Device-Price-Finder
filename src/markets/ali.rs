@@ -6,21 +6,28 @@ use serde_json::Value;
 
 pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result<Vec<Offer>> {
     if browser::is_browser_ready(client).await {
-        let search_url = format!(
+        let search_url_price = format!(
             "https://aliexpress.ru/wholesale?SearchText={}&SortType=price_asc",
             urlencoding::encode(query)
         );
+        let search_url_pop = format!(
+            "https://aliexpress.ru/wholesale?SearchText={}",
+            urlencoding::encode(query)
+        );
         let js_dom = r#"(async () => {
-            const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 500);
-            if (/captcha|проверка|robot|security/i.test(t)) {
+            const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 600);
+            if (/captcha|капча|не\s*робот|are you a robot|security check|проверка безопасности|punish|baxia/i.test(t) || location.href.includes('punish')) {
                 return { captcha: true };
             }
-            for (let i = 0; i < 6 && document.querySelectorAll('a[href*="/item/"]').length === 0; i++) {
-                await new Promise(r => setTimeout(r, 200));
+            if (/ничего не найдено|по вашему запросу ничего|no results found/i.test(t)) {
+                return { noResults: true, items: [] };
+            }
+            if (document.querySelectorAll('a[href*="/item/"]').length === 0) {
+                return { items: [] };
             }
             for (const y of [0, 800, 1600, 2400]) {
                 window.scrollTo(0, y);
-                await new Promise(r => setTimeout(r, 150));
+                await new Promise(r => setTimeout(r, 120));
             }
             window.scrollTo(0, 0);
             const pickImg = (root) => {
@@ -102,11 +109,38 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
             return { items };
         })()"#;
 
-        let dom_val = browser::navigate_and_eval(client, "aliexpress.ru", &search_url, js_dom).await?;
-        if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
-            bail!("нужно пройти капчу в окне браузера на AliExpress");
+        let mut merged = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        let mut last_err: Option<anyhow::Error> = None;
+        for search_url in [search_url_price, search_url_pop] {
+            let dom_val = match browser::navigate_and_eval(client, "aliexpress.ru", &search_url, js_dom).await {
+                Ok(v) => v,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
+                if merged.is_empty() {
+                    bail!("нужно пройти капчу в окне браузера на AliExpress");
+                }
+                break;
+            }
+            if dom_val.get("noResults").and_then(|v| v.as_bool()) == Some(true) {
+                break;
+            }
+            for o in parse_ali_dom(&dom_val) {
+                if seen_urls.insert(o.url.clone()) {
+                    merged.push(o);
+                }
+            }
         }
-        return Ok(parse_ali_dom(&dom_val));
+        if merged.is_empty() {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+        }
+        return Ok(merged);
     }
 
     let url = format!(

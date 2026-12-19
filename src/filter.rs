@@ -154,11 +154,52 @@ pub fn is_accessory_or_spare(
         return true;
     }
 
+    // Если в заголовке явно указан сам девайс (наушники, клавиатура, мышь и т.д.)
+    // и это не «... для наушников/клавиатуры» и не «без наушников», то упоминания комплекта/характеристик
+    // вроде «с амбушюрами», «PBT кейкапы», «Poron шумка», «8K донгл» не делают товар аксессуаром.
+    const PRIMARY_DEVICE_WORDS: &[&str] = &[
+        "наушники", "гарнитура", "клавиатура", "мышь", "мышка", "монитор",
+        "цап", "аудиоинтерфейс", "keyboard", "mouse", "monitor", "headphones", "earphones",
+    ];
+    const ACCESSORY_HEAD_WORDS: &[&str] = &[
+        "кабель", "провод", "шнур", "переходник", "адаптер", "разветвитель", "удлинитель",
+        "кейкап", "keycap", "чехол", "сумка", "кейс", "подставка", "держатель", "кронштейн",
+        "наклейк", "глайды", "грипсы", "ножки", "амбушюр", "насадк", "пенки", "пуллер",
+        "смазка", "стабилизатор", "пружин", "защитн", "пленк", "плёнк", "коробка", "муляж",
+        "макет", "дисплей", "экран", "тачскрин", "шлейф", "крышка", "аккумулятор", "батарея",
+        "плата", "модуль", "ремкомплект", "запчаст", "ресивер", "донгл", "док-станция",
+        "earpad", "eartip", "sound pack", "positioning board", "пластина",
+    ];
+    const FEATURE_OR_BUNDLE_KWS: &[&str] = &[
+        "шумопогл", "шумоизоляц", "шумка", "пенок", "поролон", "poron", "foam",
+        "кабель", "кабели", "провод ", "провода", "шнур", "переходник", "адаптер",
+        "кейкап", "keycap", "чехол", "чехлы", "амбушюр", "насадк", "пенки",
+        "стабилизатор", "пружин", "ресивер", "донгл", "плата",
+    ];
+
+    let starts_with_accessory = ACCESSORY_HEAD_WORDS.iter().any(|hw| title_low.starts_with(hw));
+    let has_for_in_title = title_low.contains(" для ") || title_low.contains(" for ");
+    let has_primary_device_in_title = !starts_with_accessory
+        && (PRIMARY_DEVICE_WORDS.iter().any(|dw| {
+            title_low.contains(dw)
+                && !title_low.contains(&format!("для {dw}"))
+                && !title_low.contains(&format!("for {dw}"))
+                && !title_low.contains(&format!("без {dw}"))
+        }) || (!has_for_in_title && title_matches_device(device_name, offer_title, "")));
+
     // Если в заголовке есть «... для <Модель>» (например «Кабель ... для Moondrop Variations»),
     // а до «для» нет ни одного токена искомого девайса — это аксессуар для него.
-    if !q_low.contains(" для ") && !q_low.contains(" for ") {
+    if !q_low.contains(" для ") && !q_low.contains(" for ") && !has_primary_device_in_title {
+        const GENERIC_FOR_TARGETS: &[&str] = &[
+            "игр", "пк", "компьютер", "телефон", "смартфон", "ноутбук", "музык",
+            "работ", "геймер", "дома", "gaming", "pc", "phone", "music",
+        ];
         for sep in [" для ", " for "] {
             if let Some((before, after)) = title_low.split_once(sep) {
+                let after_trim = after.trim_start();
+                if GENERIC_FOR_TARGETS.iter().any(|g| after_trim.starts_with(g)) {
+                    continue;
+                }
                 let q_tokens: Vec<&str> = q_low
                     .split(|c: char| !c.is_alphanumeric())
                     .filter(|t| t.len() >= 3)
@@ -174,6 +215,9 @@ pub fn is_accessory_or_spare(
     }
 
     for kw in TITLE_ACCESSORY_KEYWORDS {
+        if has_primary_device_in_title && FEATURE_OR_BUNDLE_KWS.contains(kw) {
+            continue;
+        }
         if title_low.contains(kw) && !q_low.contains(kw) {
             return true;
         }
@@ -225,13 +269,32 @@ pub fn is_accessory_or_spare(
     false
 }
 
+fn normalize_homoglyphs(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'а' => 'a',
+            'в' => 'b',
+            'е' | 'ё' => 'e',
+            'к' => 'k',
+            'м' => 'm',
+            'н' => 'h',
+            'о' => 'o',
+            'р' => 'p',
+            'с' => 'c',
+            'т' => 't',
+            'у' => 'y',
+            'х' => 'x',
+            _ => c,
+        })
+        .collect()
+}
+
 /// Проверяет совпадение модели в названии или описании карточки.
 pub fn title_matches_device(device_name: &str, offer_title: &str, offer_desc: &str) -> bool {
-    let combined = format!("{} {}", offer_title, offer_desc).to_lowercase();
+    let combined = normalize_homoglyphs(&format!("{} {}", offer_title, offer_desc).to_lowercase());
     let compact: String = combined.chars().filter(|c| c.is_alphanumeric()).collect();
 
-    let tokens: Vec<String> = device_name
-        .to_lowercase()
+    let tokens: Vec<String> = normalize_homoglyphs(&device_name.to_lowercase())
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2 || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit())))
         .map(str::to_string)
@@ -514,12 +577,12 @@ pub fn filter_and_sort(
         }
     }
 
-    // Оставляем топ-10 самых дешёвых предложений на Ozon после полного парса
+    // До перепроверки оставляем до 16 предложений Ozon (чтобы после отсева в verify осталось 10)
     let mut ozon_cnt = 0usize;
     filtered.retain(|o| {
         if o.marketplace == crate::models::Marketplace::Ozon {
             ozon_cnt += 1;
-            ozon_cnt <= 10
+            ozon_cnt <= 16
         } else {
             true
         }
@@ -595,6 +658,17 @@ pub fn annotate_and_filter_deals(
         });
     }
 
+    // Финальный топ-10 для Ozon уже после verify и фильтрации
+    let mut ozon_cnt = 0usize;
+    offers.retain(|o| {
+        if o.marketplace == crate::models::Marketplace::Ozon {
+            ozon_cnt += 1;
+            ozon_cnt <= 10
+        } else {
+            true
+        }
+    });
+
     offers
 }
 
@@ -660,8 +734,9 @@ fn effective_delivery_hours(o: &Offer) -> Option<u32> {
         ("дек", 12),
     ]
     .iter()
-    .find(|(p, _)| low.contains(*p))
-    .map(|(_, m)| *m);
+    .filter_map(|(p, m)| low.find(*p).map(|pos| (pos, *m)))
+    .min_by_key(|(pos, _)| *pos)
+    .map(|(_, m)| m);
     if let Some(m1) = month {
         let day: Option<u32> = low
             .split(|c: char| !c.is_ascii_digit())
@@ -674,4 +749,49 @@ fn effective_delivery_hours(o: &Offer) -> Option<u32> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{effective_delivery_hours, is_accessory_or_spare, title_matches_device};
+    use crate::models::{Marketplace, Offer};
+
+    #[test]
+    fn chinese_device_titles_pass_and_accessories_blocked() {
+        assert!(title_matches_device("Tanchjim Kasier", "Tanchjim наушники Kasier", ""));
+        assert!(title_matches_device("Tanchjim Kasier", "Tanchjim Кasier", ""));
+        assert!(!is_accessory_or_spare("Tanchjim Kasier", None, "Tanchjim наушники Kasier", ""));
+        assert!(!is_accessory_or_spare("Tanchjim Kasier", None, "Tanchjim наушники Kasier с амбушюрами и кабелем 3.5мм", ""));
+        assert!(!is_accessory_or_spare("Tanchjim Kasier", None, "Наушники для игр Tanchjim Kasier", ""));
+        assert!(!is_accessory_or_spare("MCHOSE Ace 68", Some("Клавиатуры"), "MCHOSE Ace 68 клавиатура магнитная PBT кейкапы Poron шумка", ""));
+
+        assert!(is_accessory_or_spare("Tanchjim Kasier", None, "Кабель для наушников Tanchjim Kasier", ""));
+        assert!(is_accessory_or_spare("Tanchjim Kasier", None, "Амбушюры для наушников Tanchjim Kasier", ""));
+        assert!(is_accessory_or_spare("Wooting 60HE", Some("Клавиатуры"), "Чехол для клавиатуры Wooting 60HE", ""));
+    }
+
+    #[test]
+    fn delivery_month_uses_first_in_text_not_january_first() {
+        let offer = Offer {
+            marketplace: Marketplace::Ozon,
+            title: "Test".to_string(),
+            description: String::new(),
+            image_url: String::new(),
+            price_rub: 1000,
+            delivery_hours: None,
+            delivery_cost_rub: Some(0),
+            delivery_text: "с 28 декабря по 3 января".to_string(),
+            product_rating: None,
+            reviews_count: 1,
+            seller_name: "Ozon".to_string(),
+            seller_rating: None,
+            ref_price_rub: None,
+            discount_pct: None,
+            is_ali_combo: false,
+            url: "https://www.ozon.ru/product/1/".to_string(),
+        };
+        let hrs = effective_delivery_hours(&offer).unwrap_or(0);
+        // 28 Dec is ~10 days from 18 Dec -> <= 15 days (360h), NOT 41 days (28 Jan)!
+        assert!(hrs > 0 && hrs <= 360, "unexpected hours: {hrs}");
+    }
 }

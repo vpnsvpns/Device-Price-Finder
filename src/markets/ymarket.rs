@@ -82,12 +82,20 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
                     collectDoc(parser.parseFromString(h, 'text/html'));
                 }
             } catch (_) {}
+            if (items.length === 0) {
+                const bodyTxt = document.body?.innerText || '';
+                const noResults = /ничего не нашлось|по вашему запросу ничего не найдено|товаров не найдено/i.test(bodyTxt);
+                return { items, noResults };
+            }
             return { items };
         })()"#;
 
         let dom_val = browser::navigate_and_eval(client, "market.yandex.ru", &url, js_dom).await?;
         if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
             bail!("нужно пройти SmartCaptcha в окне браузера на Яндекс Маркете");
+        }
+        if dom_val.get("noResults").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(Vec::new());
         }
         return Ok(parse_ym_dom(&dom_val));
     }
@@ -174,6 +182,7 @@ fn parse_ym_dom(val: &Value) -> Vec<Offer> {
 }
 
 fn parse_digits(s: &str) -> u64 {
-    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    let head = s.split([',', '.']).next().unwrap_or(s);
+    let digits: String = head.chars().filter(|c| c.is_ascii_digit()).collect();
     digits.parse().unwrap_or(0)
 }

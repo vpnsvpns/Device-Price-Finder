@@ -50,14 +50,25 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
             }
         }
 
-        let search_url = format!(
+        let search_url_price = format!(
             "https://www.wildberries.ru/catalog/0/search.aspx?search={}&sort=priceup",
             urlencoding::encode(query)
         );
+        let search_url_pop = format!(
+            "https://www.wildberries.ru/catalog/0/search.aspx?search={}&sort=popular",
+            urlencoding::encode(query)
+        );
         let js_dom_body = r#"(async () => {
-            const txt = document.body ? document.body.innerText : '';
+            const txt = document.body ? document.body.innerText.trim() : '';
             if (/почти готово|captcha|доступ ограничен/i.test(document.title + ' ' + txt.slice(0, 400))) {
                 return { captcha: true };
+            }
+            if (/ничего не нашлось|по вашему запросу ничего не найдено|товары не найдены/i.test(txt)) {
+                return { noResults: true, items: [] };
+            }
+            const hasCards = document.querySelector('article[data-nm-id], .product-card[data-nm-id], article.product-card, a[href*="/detail.aspx"]');
+            if (!hasCards && txt.length < 40) {
+                return { items: [], debugTitle: document.title, debugLen: txt.length, debugLinks: 0 };
             }
             window.scrollTo(0, 1200);
             await new Promise(r => setTimeout(r, 120));
@@ -144,18 +155,97 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
         })()"#;
 
         let js_dom = format!("const wbDest = {};\n{}", cfg.location.wb_dest, js_dom_body);
-        let dom_val = browser::navigate_and_eval(client, "wildberries.ru", &search_url, &js_dom).await?;
-        if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
-            bail!("нужно пройти проверку в окне браузера на Wildberries");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        let mut merged_dom = Vec::new();
+        let mut seen_dom_urls = std::collections::HashSet::new();
+        let mut last_dom_val = Value::Null;
+        let mut saw_no_results = false;
+
+        for search_url in [search_url_price, search_url_pop] {
+            let mut dom_val = match browser::navigate_and_eval(client, "wildberries.ru", &search_url, &js_dom).await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
+                if merged_dom.is_empty() {
+                    bail!("нужно пройти проверку в окне браузера на Wildberries");
+                }
+                break;
+            }
+            if dom_val.get("noResults").and_then(|v| v.as_bool()) == Some(true) {
+                saw_no_results = true;
+                continue;
+            }
+            let mut parsed = parse_wb_dom(&dom_val);
+            if parsed.is_empty() && dom_val.get("debugLen").and_then(|v| v.as_u64()).unwrap_or(0) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if let Ok(retry_val) = browser::navigate_and_eval(client, "wildberries.ru", &search_url, &js_dom).await {
+                    if retry_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
+                        if merged_dom.is_empty() {
+                            bail!("нужно пройти проверку в окне браузера на Wildberries");
+                        }
+                        break;
+                    }
+                    if retry_val.get("noResults").and_then(|v| v.as_bool()) == Some(true) {
+                        saw_no_results = true;
+                        continue;
+                    }
+                    dom_val = retry_val;
+                    parsed = parse_wb_dom(&dom_val);
+                }
+            }
+            last_dom_val = dom_val;
+            for o in parsed {
+                if seen_dom_urls.insert(o.url.clone()) {
+                    merged_dom.push(o);
+                }
+            }
         }
-        let parsed = parse_wb_dom(&dom_val);
-        if parsed.is_empty() {
-            let dt = dom_val.get("debugTitle").and_then(|v| v.as_str()).unwrap_or("");
-            let dl = dom_val.get("debugLen").and_then(|v| v.as_u64()).unwrap_or(0);
-            let dk = dom_val.get("debugLinks").and_then(|v| v.as_u64()).unwrap_or(0);
-            bail!("WB 0 карточек (title='{dt}', bodyLen={dl}, links={dk})");
+        if !merged_dom.is_empty() {
+            return Ok(merged_dom);
         }
-        return Ok(parsed);
+        if saw_no_results {
+            return Ok(Vec::new());
+        }
+        let dt = last_dom_val.get("debugTitle").and_then(|v| v.as_str()).unwrap_or("");
+        let dl = last_dom_val.get("debugLen").and_then(|v| v.as_u64()).unwrap_or(0);
+        let dk = last_dom_val.get("debugLinks").and_then(|v| v.as_u64()).unwrap_or(0);
+        let _dom_err = format!("WB 0 карточек (title='{dt}', bodyLen={dl}, links={dk})");
+
+        let (r_price, r_pop) = tokio::join!(
+            client
+                .get(&api_price_url)
+                .header("Accept", "application/json")
+                .header("Origin", "https://www.wildberries.ru")
+                .header("Referer", "https://www.wildberries.ru/")
+                .send(),
+            client
+                .get(&api_url)
+                .header("Accept", "application/json")
+                .header("Origin", "https://www.wildberries.ru")
+                .header("Referer", "https://www.wildberries.ru/")
+                .send()
+        );
+        let mut merged = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        for res in [r_price, r_pop] {
+            if let Ok(resp) = res {
+                if resp.status().is_success() {
+                    if let Ok(json) = resp.json::<Value>().await {
+                        for o in parse_wb_json(&json) {
+                            if seen_urls.insert(o.url.clone()) {
+                                merged.push(o);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !merged.is_empty() {
+            return Ok(merged);
+        }
+        bail!("{_dom_err}");
     }
 
     let (r_price, r_pop) = tokio::join!(

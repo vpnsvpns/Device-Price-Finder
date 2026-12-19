@@ -113,14 +113,14 @@ pub fn ensure_started() {
 
         let opts = CoreWebView2EnvironmentOptions::default();
         opts.set_additional_browser_arguments(
-            "--remote-debugging-port=9222 --remote-allow-origins=* --disable-gpu --renderer-process-limit=1 --js-flags=--max-old-space-size=256 --disable-accelerated-2d-canvas --disable-site-isolation-trials --disk-cache-size=1 --media-cache-size=1 --mute-audio --disable-background-networking --no-pings --disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints".to_string(),
+            "--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 --disable-gpu --renderer-process-limit=1 --js-flags=--max-old-space-size=256 --disable-accelerated-2d-canvas --disable-site-isolation-trials --disk-cache-size=1 --media-cache-size=1 --mute-audio --disable-background-networking --no-pings --disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints".to_string(),
         );
         let env_opts: ICoreWebView2EnvironmentOptions = opts.into();
 
         static WV2_LOADER_BYTES: &[u8] = include_bytes!("../WebView2Loader.dll");
         let loader_path = data_dir.join("WebView2Loader.dll");
-        let need_write = std::fs::metadata(&loader_path)
-            .map(|m| m.len() != WV2_LOADER_BYTES.len() as u64)
+        let need_write = std::fs::read(&loader_path)
+            .map(|b| b.as_slice() != WV2_LOADER_BYTES)
             .unwrap_or(true);
         if need_write {
             let _ = std::fs::write(&loader_path, WV2_LOADER_BYTES);
@@ -171,6 +171,7 @@ pub fn show_window() {
     for _ in 0..20 {
         let raw = HOST_HWND.load(Ordering::SeqCst);
         if raw != 0 {
+            VISIBLE.store(true, Ordering::SeqCst);
             unsafe {
                 let _ = PostMessageW(HWND(raw as *mut _), WM_APP_SHOW, WPARAM(0), LPARAM(0));
             }
@@ -181,6 +182,7 @@ pub fn show_window() {
 }
 
 pub fn hide_window() {
+    VISIBLE.store(false, Ordering::SeqCst);
     let raw = HOST_HWND.load(Ordering::SeqCst);
     if raw != 0 {
         unsafe {

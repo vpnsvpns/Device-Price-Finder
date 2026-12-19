@@ -9,6 +9,7 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
         bail!("нужен браузер — нажмите «🌐 Открыть браузер для проверок»");
     }
 
+    let is_my_city = cfg.avito_scope == AvitoScope::MyCity;
     let region_slug = match cfg.avito_scope {
         AvitoScope::MyCity => cfg.location.avito_slug.as_str(),
         AvitoScope::AllRussia => "rossiya",
@@ -16,7 +17,7 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
 
     // s=1 — сортировка по цене (дешевле), с опциональной категорией и фильтром состояния
     let cat_slug = cfg.avito_category.slug();
-    let url = if cat_slug.is_empty() {
+    let mut url = if cat_slug.is_empty() {
         format!("https://www.avito.ru/{region_slug}?q={}&s=1", urlencoding::encode(query))
     } else {
         format!(
@@ -24,6 +25,9 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
             urlencoding::encode(query)
         )
     };
+    if is_my_city {
+        url.push_str("&localPriority=1");
+    }
 
     let want_labels: &[&str] = match cfg.avito_condition {
         AvitoCondition::Any => &[],
@@ -38,16 +42,21 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
 
     let js_dom = format!(
         r#"(async () => {{
-        for (let i = 0; i < 10 && !document.title && document.querySelectorAll('[data-marker="item"]').length === 0; i++) {{
-            await new Promise(r => setTimeout(r, 250));
-        }}
-        const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 600);
-        if (/доступ ограничен|проблема с ip|firewall|captcha|я не робот|подтвердите, что вы не робот/i.test(t) || location.href.includes('captcha')) {{
+        const fullBody = document.body?.innerText || '';
+        const t = (document.title || '') + ' ' + fullBody.slice(0, 1200);
+        if (/доступ ограничен|проблем[аы]?\s+с\s+ip|firewall|captcha|я не робот|подтвердите, что вы не робот/i.test(t) || location.href.includes('captcha')) {{
             return {{ captcha: true }};
+        }}
+        const cards0 = document.querySelectorAll('[data-marker="item"], [data-item-id]').length;
+        if (cards0 === 0) {{
+            const bodyLow = fullBody.slice(0, 6000);
+            const noRes = /ничего не найдено|ничего не нашлось|по вашему запросу ничего|объявлений не найдено|попробуйте изменить запрос/i.test(bodyLow);
+            const otherOnly = {is_my_city} && /в других городах|из других регионов|товары с доставкой из других/i.test(bodyLow);
+            return {{ items: [], noResults: noRes, otherCitiesOnly: otherOnly }};
         }}
         const wants = {wants_json};
         let filterApplied = false;
-        if (wants.length > 0 && !window.__avitoCondApplied) {{
+        if (wants.length > 0 && window.__avitoCondApplied !== wants[0]) {{
             const findCondBtn = () => Array.from(document.querySelectorAll('button, a, label, span[role="button"]'))
                 .find(el => wants.some(w => (el.innerText || '').trim() === w));
             let hit = findCondBtn();
@@ -69,13 +78,28 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
                 await new Promise(r => setTimeout(r, 1300));
                 filterApplied = true;
             }}
-        }} else if (wants.length > 0 && window.__avitoCondApplied) {{
+        }} else if (wants.length > 0 && window.__avitoCondApplied === wants[0]) {{
             filterApplied = true;
         }}
-        const cards = Array.from(document.querySelectorAll('[data-marker="item"]'));
+        const serpRoot = document.querySelector('[data-marker="catalog-serp"]') || document;
+        let cards = Array.from(serpRoot.querySelectorAll('[data-marker="item"], [data-item-id]'));
+        let otherCitiesOnly = false;
+        if ({is_my_city} && cards.length > 0) {{
+            const stopEl = Array.from(serpRoot.querySelectorAll('h2, h3, [data-marker*="header"], [data-marker*="other-regions"], [class*="items-header"], [class*="subTitle"]'))
+                .find(el => {{
+                    if (el.closest('[data-marker="item"], [data-marker*="filter"], form')) return false;
+                    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                    return txt.length > 6 && txt.length < 140 && /в других городах|из других регионов|товары с доставкой из других/i.test(txt);
+                }});
+            if (stopEl) {{
+                cards = cards.filter(c => (c.compareDocumentPosition(stopEl) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+                if (cards.length === 0) otherCitiesOnly = true;
+            }}
+        }}
         if (cards.length === 0) {{
-            const noRes = /ничего не найдено|по вашему запросу ничего/i.test(txt);
-            return {{ items: [], noResults: noRes, debugTitle: document.title, debugCards: 0 }};
+            const bodyLow = fullBody.slice(0, 6000);
+            const noRes = /ничего не найдено|ничего не нашлось|по вашему запросу ничего|объявлений не найдено|попробуйте изменить запрос/i.test(bodyLow);
+            return {{ items: [], noResults: noRes, otherCitiesOnly }};
         }}
         for (const frac of [0.25, 0.5, 0.75, 1.0]) {{
             window.scrollTo(0, document.body.scrollHeight * frac);
@@ -126,7 +150,8 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
             const priceText = priceMeta || (c.querySelector('[data-marker="item-price"]')?.innerText || '').trim();
             const imageUrl = pickImg(c);
             const desc = (c.querySelector('[data-marker="item-specific-params"], [class*="item-description"]')?.innerText || '').replace(/\n+/g, ' · ').trim();
-            const loc = (c.querySelector('[data-marker="item-location"], [data-marker="item-address"]')?.innerText || '').replace(/\n+/g, ' ').trim();
+            const geoEl = c.querySelector('[data-marker="item-location"], [data-marker="item-address"], [class*="geo-root"], [class*="geo-address"], [class*="geo-georeferences"]');
+            const loc = (geoEl?.innerText || '').replace(/\n+/g, ' ').trim();
             const hasDelivery = !!c.querySelector('[data-marker*="delivery"], [class*="delivery"]') || /авито доставка/i.test(c.innerText || '');
             const sellerScore = (c.querySelector('[data-marker="seller-rating/score"]')?.innerText || '').trim();
             const sellerRevs = (c.querySelector('[data-marker="seller-rating/summary"]')?.innerText || '').trim();
@@ -135,34 +160,107 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
                 items.push({{ href, title, desc, imageUrl, priceText, loc, hasDelivery, sellerScore, sellerRevs, sellerName }});
             }}
         }}
-        return {{ items, filterApplied, debugTitle: document.title, debugCards: cards.length, debugLinks: document.querySelectorAll('a[href*="_"]').length }};
+        return {{ items, filterApplied, finalPath: location.pathname || '', debugTitle: document.title, debugCards: cards.length, debugLinks: document.querySelectorAll('a[href*="_"]').length }};
     }})()"#,
-        wants_json = serde_json::to_string(want_labels)?
+        wants_json = serde_json::to_string(want_labels)?,
+        is_my_city = if is_my_city { "true" } else { "false" }
     );
 
     let dom_val = browser::navigate_and_eval(client, "avito.ru", &url, &js_dom).await?;
     if dom_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
         bail!("нужно пройти проверку в окне браузера на Avito");
     }
+    if dom_val.get("noResults").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(Vec::new());
+    }
+    if dom_val.get("otherCitiesOnly").and_then(|v| v.as_bool()) == Some(true) {
+        bail!("в выбранном городе объявлений нет (есть в других городах — переключите на «По всей России»)");
+    }
 
     let filter_applied = dom_val
         .get("filterApplied")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let mut parsed = parse_avito_dom(&dom_val);
+    let final_slug = dom_val
+        .get("finalPath")
+        .and_then(|v| v.as_str())
+        .and_then(|p| p.trim_start_matches('/').split('/').next())
+        .filter(|s| !s.is_empty() && *s != "rossiya" && *s != "all" && *s != "items");
+    let expected_slug = if is_my_city {
+        final_slug.or_else(|| {
+            let s = cfg.location.avito_slug.as_str();
+            (!s.is_empty() && s != "rossiya").then_some(s)
+        })
+    } else {
+        None
+    };
+    let mut parsed = parse_avito_dom(&dom_val, expected_slug);
     if cfg.avito_condition != AvitoCondition::Any {
         parsed.retain(|o| card_matches_condition(o, cfg.avito_condition, filter_applied));
     }
+    let matching_count = parsed
+        .iter()
+        .filter(|o| {
+            crate::filter::title_matches_device(query, &o.title, &o.description)
+                && !crate::filter::is_accessory_or_spare(query, None, &o.title, &o.description)
+        })
+        .count();
+    if matching_count < 5 {
+        let rel_url = url.replace("&s=1", "");
+        if rel_url != url {
+            if let Ok(rel_val) = browser::navigate_and_eval(client, "avito.ru", &rel_url, &js_dom).await {
+                if rel_val.get("captcha").and_then(|v| v.as_bool()) != Some(true) {
+                    let rel_fa = rel_val.get("filterApplied").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mut rel_parsed = parse_avito_dom(&rel_val, expected_slug);
+                    if cfg.avito_condition != AvitoCondition::Any {
+                        rel_parsed.retain(|o| card_matches_condition(o, cfg.avito_condition, rel_fa));
+                    }
+                    let mut seen_urls: std::collections::HashSet<String> =
+                        parsed.iter().map(|o| o.url.clone()).collect();
+                    for o in rel_parsed {
+                        if seen_urls.insert(o.url.clone()) {
+                            parsed.push(o);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if parsed.is_empty() {
-        let dt = dom_val.get("debugTitle").and_then(|v| v.as_str()).unwrap_or("");
-        let dc = dom_val.get("debugCards").and_then(|v| v.as_u64()).unwrap_or(0);
-        let dl = dom_val.get("debugLinks").and_then(|v| v.as_u64()).unwrap_or(0);
-        bail!("Avito 0 карточек (title='{dt}', cards={dc}, links={dl})");
+        if is_my_city {
+            bail!("в выбранном городе объявлений не найдено (попробуйте «По всей России»)");
+        }
+        bail!("объявлений не найдено");
     }
     Ok(parsed)
 }
 
-fn parse_avito_dom(val: &Value) -> Vec<Offer> {
+fn extract_avito_url_city_slug(href: &str) -> Option<&str> {
+    let stripped = href
+        .strip_prefix("https://")
+        .or_else(|| href.strip_prefix("http://"))
+        .or_else(|| href.strip_prefix("//"));
+    let path = if let Some(after_scheme) = stripped {
+        let (_, rest) = after_scheme.split_once('/')?;
+        rest
+    } else {
+        href.trim_start_matches('/')
+    };
+    let mut parts = path.split('/');
+    let first = parts.next()?;
+    let second = parts.next()?;
+    if first.is_empty()
+        || second.is_empty()
+        || first.contains('.')
+        || first == "items"
+        || first == "brands"
+    {
+        return None;
+    }
+    Some(first)
+}
+
+fn parse_avito_dom(val: &Value, expected_city_slug: Option<&str>) -> Vec<Offer> {
     let mut out = Vec::new();
     let Some(items) = val.get("items").and_then(|v| v.as_array()) else {
         return out;
@@ -176,6 +274,14 @@ fn parse_avito_dom(val: &Value) -> Vec<Offer> {
         let price_rub = parse_digits(it.get("priceText").and_then(|v| v.as_str()).unwrap_or(""));
         if href.is_empty() || title.is_empty() || price_rub == 0 {
             continue;
+        }
+
+        if let Some(exp_slug) = expected_city_slug {
+            if let Some(item_slug) = extract_avito_url_city_slug(href) {
+                if item_slug != exp_slug {
+                    continue;
+                }
+            }
         }
 
         let url = if href.starts_with("http") {
@@ -261,7 +367,7 @@ fn detect_explicit_condition(txt: &str) -> Option<AvitoCondition> {
 }
 
 fn card_matches_condition(o: &Offer, cond: AvitoCondition, filter_applied: bool) -> bool {
-    if cond == AvitoCondition::Any {
+    if cond == AvitoCondition::Any || filter_applied {
         return true;
     }
     let txt = format!("{} {}", o.title, o.description)
