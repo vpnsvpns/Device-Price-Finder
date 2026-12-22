@@ -1,6 +1,6 @@
 use crate::browser;
 use crate::filter::is_accessory_or_spare;
-use crate::models::{AvitoCondition, Marketplace, Offer, SearchConfig};
+use crate::models::{AvitoCondition, DeliveryCostFilter, Marketplace, Offer, SearchConfig};
 use reqwest::Client;
 use serde_json::Value;
 
@@ -26,20 +26,43 @@ pub async fn verify_top_offers(
         return (offers, warnings);
     }
 
-    let mut verified = Vec::with_capacity(offers.len());
+    let mut verified: Vec<Offer> = Vec::with_capacity(offers.len());
     let mut checked = 0usize;
-    let idx = 0usize;
+    let max_checks = top_n.max(6);
     let mut blocked_markets: Vec<Marketplace> = Vec::new();
     let mut last_mp: Option<Marketplace> = None;
 
-    while idx < offers.len() && checked < top_n {
-        let offer = offers.remove(idx);
+    // Во время фоновой перепроверки карточек НЕ выкидываем окно капчи поверх программы:
+    // при капче просто оставляем цены из выдачи и ставим предупреждение.
+    browser::set_captcha_interactive(false);
+
+    while !offers.is_empty() && checked < max_checks {
+        if checked >= top_n {
+            // Если после проверки топ-N самая дешёвая непроверенная карточка — из Яндекс Маркета
+            // или AliExpress (где часто бывает платная доставка), и она всё ещё дешевле уже
+            // проверенных лучших вариантов — продолжаем проверять, чтобы непроверенная карточка
+            // не перехватывала плашку «Лучшая цена».
+            let next_is_paid_mp = matches!(
+                offers[0].marketplace,
+                Marketplace::YandexMarket | Marketplace::AliExpress
+            ) && offers[0].delivery_cost_rub.is_none();
+            let best_verified_total = verified
+                .iter()
+                .map(|o| o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+                .min()
+                .unwrap_or(u64::MAX);
+            let next_total = offers[0].price_rub + offers[0].delivery_cost_rub.unwrap_or(0);
+            if !(next_is_paid_mp && next_total <= best_verified_total) {
+                break;
+            }
+        }
+        let offer = offers.remove(0);
         if blocked_markets.contains(&offer.marketplace) {
             verified.push(offer);
             continue;
         }
         if last_mp == Some(offer.marketplace) {
-            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
         }
         last_mp = Some(offer.marketplace);
         checked += 1;
@@ -53,7 +76,12 @@ pub async fn verify_top_offers(
                     || cfg.allow_no_reviews
                     || updated.reviews_count > 0;
                 let combo_ok = !cfg.hide_ali_combo || !updated.is_ali_combo;
-                if seller_ok && reviews_ok && combo_ok && updated.price_rub > 0 {
+                let deliv_cost_ok = match cfg.delivery_cost_filter {
+                    DeliveryCostFilter::Any => true,
+                    DeliveryCostFilter::FreeOnly => updated.delivery_cost_rub.unwrap_or(0) == 0,
+                    DeliveryCostFilter::MaxRub(max_c) => updated.delivery_cost_rub.unwrap_or(0) <= max_c,
+                };
+                if seller_ok && reviews_ok && combo_ok && deliv_cost_ok && updated.price_rub > 0 {
                     verified.push(updated);
                 }
             }
@@ -76,6 +104,7 @@ pub async fn verify_top_offers(
         }
     }
 
+    browser::set_captcha_interactive(true);
     verified.extend(offers);
     verified.sort_by_key(|o| o.price_rub + o.delivery_cost_rub.unwrap_or(0));
     (verified, warnings)
@@ -212,9 +241,28 @@ async fn verify_one(
                 }
                 const el = document.querySelector('[data-auto="price-value"], [data-auto="snippet-price-current"]');
                 const price = parseInt((el?.innerText || '').replace(/\D/g, ''), 10) || 0;
+                const dScope = body.replace(/[\u00a0\u2009\u202f\s]+/g, ' ').slice(0, 8000);
+                let delivDate = '';
+                let delivCost = null;
+                const mDeliv = dScope.match(/(\d+(?:\s*[–—-]\s*\d+)?\s*(?:янв|фев|мар|апр|мая|май|июн|июл|авг|сен|окт|ноя|дек)[а-я.]*)[.,\s]+(?:в\s+)?(?:пункт\s+выдачи|пвз|курьером|почтой)[^₽]{0,30}?(бесплатно|\d[\d\s]*₽)/i);
+                if (mDeliv) {
+                    delivDate = mDeliv[1].replace(/\s+/g, ' ').trim();
+                    delivCost = /бесплатно/i.test(mDeliv[2])
+                        ? 0
+                        : (parseInt(mDeliv[2].replace(/\D/g, ''), 10) || 0);
+                } else {
+                    const mAlt = dScope.match(/(?:пункт\s+выдачи|пвз|курьером|почтой|доставка\s+магазина)[^₽]{0,60}?(бесплатно|\d[\d\s]*₽)/i);
+                    if (mAlt) {
+                        delivCost = /бесплатно/i.test(mAlt[1])
+                            ? 0
+                            : (parseInt(mAlt[1].replace(/\D/g, ''), 10) || 0);
+                    }
+                }
                 return {
                     items: price ? [{ price }] : [],
                     price,
+                    delivDate,
+                    delivCost,
                     snippet: body.slice(0, 2500)
                 };
             })()"#,

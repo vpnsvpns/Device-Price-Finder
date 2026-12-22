@@ -174,18 +174,23 @@ pub fn is_accessory_or_spare(
         "шумопогл", "шумоизоляц", "шумка", "пенок", "поролон", "poron", "foam",
         "кабель", "кабели", "провод ", "провода", "шнур", "переходник", "адаптер",
         "кейкап", "keycap", "чехол", "чехлы", "амбушюр", "насадк", "пенки",
-        "стабилизатор", "пружин", "ресивер", "донгл", "плата",
+        "стабилизатор", "пружин", "ресивер", "донгл", "плата", "для наушников", "крышка для",
     ];
 
     let starts_with_accessory = ACCESSORY_HEAD_WORDS.iter().any(|hw| title_low.starts_with(hw));
-    let has_for_in_title = title_low.contains(" для ") || title_low.contains(" for ");
+    let head_before_for = [" для ", " for "]
+        .iter()
+        .filter_map(|sep| title_low.split_once(sep).map(|(b, _)| b))
+        .min_by_key(|b| b.len())
+        .unwrap_or(&title_low);
+    let has_device_before_for = title_matches_device(device_name, head_before_for, "");
     let has_primary_device_in_title = !starts_with_accessory
         && (PRIMARY_DEVICE_WORDS.iter().any(|dw| {
             title_low.contains(dw)
                 && !title_low.contains(&format!("для {dw}"))
                 && !title_low.contains(&format!("for {dw}"))
                 && !title_low.contains(&format!("без {dw}"))
-        }) || (!has_for_in_title && title_matches_device(device_name, offer_title, "")));
+        }) || has_device_before_for);
 
     // Если в заголовке есть «... для <Модель>» (например «Кабель ... для Moondrop Variations»),
     // а до «для» нет ни одного токена искомого девайса — это аксессуар для него.
@@ -601,11 +606,20 @@ pub fn annotate_and_filter_deals(
         return offers;
     }
 
-    // Пересортировка с учётом уточнённой при проверке стоимости доставки
+    // Пересортировка с учётом уточнённой при проверке стоимости доставки.
+    // Непроверенные карточки Яндекс Маркета с «Доставка магазина» (часто платная)
+    // ставим после проверенных, чтобы непроверенная более дорогая база (напр. 366 ₽)
+    // не обгоняла проверенные 284 ₽ + 219 ₽ = 503 ₽.
+    let is_unverified_store_deliv = |o: &Offer| {
+        o.marketplace == crate::models::Marketplace::YandexMarket
+            && o.delivery_cost_rub.is_none()
+            && o.delivery_text.to_lowercase().contains("доставка магазина")
+    };
     match cfg.delivery_pref {
         DeliveryPreference::DoesNotMatter => {
             offers.sort_by_key(|o| {
                 (
+                    is_unverified_store_deliv(o),
                     o.price_rub + o.delivery_cost_rub.unwrap_or(0),
                     effective_delivery_hours(o).unwrap_or(u32::MAX),
                 )
@@ -614,7 +628,11 @@ pub fn annotate_and_filter_deals(
         DeliveryPreference::Faster => {
             offers.sort_by_key(|o| {
                 let day_bucket = effective_delivery_hours(o).map(|h| (h + 23) / 24).unwrap_or(999);
-                (day_bucket, o.price_rub + o.delivery_cost_rub.unwrap_or(0))
+                (
+                    is_unverified_store_deliv(o),
+                    day_bucket,
+                    o.price_rub + o.delivery_cost_rub.unwrap_or(0),
+                )
             });
         }
     }
@@ -768,6 +786,22 @@ mod tests {
         assert!(is_accessory_or_spare("Tanchjim Kasier", None, "Кабель для наушников Tanchjim Kasier", ""));
         assert!(is_accessory_or_spare("Tanchjim Kasier", None, "Амбушюры для наушников Tanchjim Kasier", ""));
         assert!(is_accessory_or_spare("Wooting 60HE", Some("Клавиатуры"), "Чехол для клавиатуры Wooting 60HE", ""));
+    }
+
+    #[test]
+    fn ozon_seo_stuffed_titles_pass_when_device_is_before_for() {
+        assert!(!is_accessory_or_spare(
+            "nicehck C04",
+            None,
+            "Жидкие силиконовые вкладыши NICEHCK C04, размер SS/S/M/L,4Paris (8 шт/компл),Расширенная крышка для наушников Soundstage,чехол для гарнитуры с частотой 7HZ BLON TANGZU KZ Vader Castor PRO TRN Conch",
+            ""
+        ));
+        assert!(!is_accessory_or_spare(
+            "nicehck C04",
+            None,
+            "Жидкие силиконовые ушные вкладыши NICEHCK C04 Гибкие шумоизоляционные ушные вкладыши, удобные для кожи, Многоразовые ушные вкладыши для Explorer 4U NX8 Cantor",
+            ""
+        ));
     }
 
     #[test]

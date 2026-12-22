@@ -452,7 +452,9 @@ async fn navigate_and_eval_inner(
         }
 
         if last_val.get("captcha").and_then(|v| v.as_bool()) == Some(true) {
-            crate::webview_host::show_window();
+            if CAPTCHA_INTERACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+                crate::webview_host::show_window();
+            }
             return Ok(last_val);
         }
         if last_val.get("noResults").and_then(|v| v.as_bool()) == Some(true) {

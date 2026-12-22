@@ -939,17 +939,34 @@ fn render_offer_card(
                             }
                             draw_mp_icon(ui, mp_icons, o.marketplace, 14.0);
                             ui.label(egui::RichText::new(o.marketplace.label()).strong());
-                            ui.label(&o.title);
+                            let short_title = truncate_chars(&o.title, 90);
+                            let t_resp = ui.label(&short_title);
+                            if short_title != o.title {
+                                t_resp.on_hover_text(&o.title);
+                            }
                         });
                     });
                 });
                 if !o.description.is_empty() {
-                    ui.label(egui::RichText::new(&o.description).weak().small());
+                    let short_desc = truncate_chars(&o.description, 110);
+                    let d_resp = ui.label(egui::RichText::new(&short_desc).weak().small());
+                    if short_desc != o.description {
+                        d_resp.on_hover_text(&o.description);
+                    }
                 }
                 ui.horizontal_wrapped(|ui| {
                     let d_cost = match o.delivery_cost_rub {
-                        Some(0) | None => String::new(),
+                        Some(0) => String::new(),
                         Some(c) => format!(" · доставка ~{c} ₽"),
+                        None => {
+                            if o.marketplace == Marketplace::YandexMarket
+                                && o.delivery_text.to_lowercase().contains("доставка магазина")
+                            {
+                                " · дост. не проверена".to_string()
+                            } else {
+                                String::new()
+                            }
+                        }
                     };
                     let d_disp = format_delivery_with_dates(o);
                     let is_placeholder_deliv = matches!(
@@ -1229,6 +1246,20 @@ fn is_safe_public_http_url(u: &str) -> bool {
         return false;
     }
     true
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    if let Some(pos) = prefix.rfind([' ', ',', ';', '·']) {
+        if pos > max_chars / 2 {
+            return format!("{}…", prefix[..pos].trim_end_matches([' ', ',', ';', '·']));
+        }
+    }
+    format!("{}…", prefix.trim_end())
 }
 
 fn short_region_name(display_name: &str) -> String {
