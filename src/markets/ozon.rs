@@ -50,9 +50,16 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
         );
         let js_dom = format!(
             r#"(async () => {{
-            const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 500);
+            const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 600);
             if (/antibot|доступ ограничен|подтвердите, что вы не бот|cloudflare/i.test(t)) {{
                 return {{ captcha: true }};
+            }}
+            if (document.querySelectorAll('a[href*="/product/"]').length === 0) {{
+                const bodyTxt = document.body?.innerText || '';
+                if (/простите, по вашему запросу товаров сейчас нет|ничего не нашлось/i.test(bodyTxt)) {{
+                    return {{ items: [], apiJsons: [], detailMap: {{}}, noResults: true }};
+                }}
+                return {{ items: [], apiJsons: [], detailMap: {{}} }};
             }}
             const pickImg = (root) => {{
                 const imgs = Array.from(root.querySelectorAll('img'));
@@ -189,13 +196,13 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
                     }}
                 }}
             }};
+            const detailMap = {{}};
             const hasAny = items.length > 0 || apiJsons.length > 0;
             if (!hasAny) {{
                 const bodyTxt = document.body?.innerText || '';
                 const noResults = /простите, по вашему запросу товаров сейчас нет|ничего не нашлось/i.test(bodyTxt);
                 return {{ items, apiJsons, detailMap, noResults }};
             }}
-            const detailMap = {{}};
             const limitedIds = candIds.slice(0, 12);
             for (let i = 0; i < limitedIds.length; i += 6) {{
                 await Promise.all(limitedIds.slice(i, i + 6).map(async id => {{
@@ -203,7 +210,7 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
                         const r = await fetch('https://www.ozon.ru/api/entrypoint-api.bx/page/json/v2?url=' + encodeURIComponent('/product/' + id + '/'), {{ credentials: 'include' }});
                         if (!r.ok) return;
                         const j = await r.json();
-                        let seoTitle = (j?.seo?.title || '').replace(/\s*купить с доставкой на OZON.*$/i, '').replace(/\s*\(\d{{5,}}\)\s*$/g, '').trim();
+                        let seoTitle = (j?.seo?.title || '').replace(/\s*купить\b.*$/i, '').replace(/\s*\(\d{{5,}}\)\s*$/g, '').trim();
                         const ws = j?.widgetStates || {{}};
                         let heading = '';
                         let deliv = '';
@@ -221,7 +228,9 @@ pub async fn search(client: &Client, query: &str, _cfg: &SearchConfig) -> Result
                         }}
                         const title = (heading || seoTitle || '').replace(/\s+/g, ' ').trim();
                         const descParts = [];
-                        if (seoTitle && !title.toLowerCase().includes(seoTitle.toLowerCase())) {{
+                        const tLow = title.toLowerCase();
+                        const sLow = seoTitle.toLowerCase();
+                        if (seoTitle && !tLow.includes(sLow) && !sLow.startsWith(tLow.slice(0, 30))) {{
                             descParts.push(seoTitle);
                         }}
                         for (const s of specs) {{

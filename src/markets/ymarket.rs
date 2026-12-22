@@ -14,9 +14,15 @@ pub async fn search(client: &Client, query: &str, cfg: &SearchConfig) -> Result<
 
     if browser::is_browser_ready(client).await {
         let js_dom = r#"(async () => {
-            const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 500);
+            const t = document.title + ' ' + (document.body?.innerText || '').slice(0, 600);
             if (/smartcaptcha|вы не робот|подтвердите, что запросы/i.test(t) || location.href.includes('showcaptcha')) {
                 return { captcha: true };
+            }
+            const hasCards0 = document.querySelector('[data-auto="searchOrganic"], article[data-autotest-id="product-snippet"], [data-zone-name="snippet-card"]');
+            if (!hasCards0) {
+                const bodyTxt = document.body?.innerText || '';
+                const noResults = /ничего не нашлось|по вашему запросу ничего не найдено|товаров не найдено/i.test(bodyTxt);
+                return { items: [], noResults };
             }
             for (const frac of [0.5, 0.92]) {
                 window.scrollTo(0, document.body.scrollHeight * frac);
@@ -154,8 +160,21 @@ fn parse_ym_dom(val: &Value) -> Vec<Offer> {
             .filter(|&r| r > 0.0 && r <= 5.0);
         let reviews_count = parse_digits(it.get("revText").and_then(|v| v.as_str()).unwrap_or("")) as u32;
         let deliv = it.get("delivText").and_then(|v| v.as_str()).unwrap_or("").replace('\n', " ").trim().to_string();
-        let delivery_cost_rub = if deliv.to_lowercase().contains("бесплатн") {
+        let deliv_low = deliv.to_lowercase();
+        let delivery_cost_rub = if deliv_low.contains("бесплатн") {
             Some(0)
+        } else if let Some(rub_pos) = deliv.find('₽') {
+            let before = &deliv[..rub_pos];
+            let digits: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || *c == ' ' || *c == '\u{00a0}')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            digits.parse::<u64>().ok().filter(|&n| n > 0)
         } else {
             None
         };
